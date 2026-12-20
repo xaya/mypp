@@ -100,12 +100,12 @@ private:
   std::vector<const char*> stringPtrs;
 
   /**
-   * For input parameters, the is-null mask for batch-binding columns
-   * to some NULL values.
+   * For input parameters, the indicators for batch-binding columns
+   * to some NULL or default values.
    *
    * For output parameters, whether or not they are null.
    */
-  std::vector<my_bool> isNull;
+  std::vector<my_bool> indicatorMap;
 
   /** The result metadata, if the statement has been queried.  */
   MYSQL_RES* resMeta = nullptr;
@@ -135,6 +135,13 @@ private:
    * Returns the index of the named output column.
    */
   unsigned GetIndex (const std::string& col) const;
+
+  /**
+   * Common implementation for marking the values of a parameter for which
+   * the mask is set with the given indicator (NULL or default) in a batch.
+   */
+  void BindIndicatorImpl (unsigned num, const std::vector<bool>& mask,
+                          enum_indicator_type indicator);
 
   /**
    * Common implementation for binding integer parameters (scalar and batch).
@@ -222,6 +229,22 @@ public:
    * to mask out values that should be NULL.
    */
   void BindNull (unsigned num, const std::vector<bool>& nullMask);
+
+  /**
+   * Binds values of the given parameter to the default value of the column,
+   * with a mask specifying for which rows this is done (batch mode).  This
+   * is the same as if the column was left out when inserting those rows.
+   *
+   * As with the NULL mask, the parameter has to be bound to some values
+   * before.  Both masks can be applied to the same parameter; each replaces
+   * a previous mask of its own kind, and the later one wins for a row that
+   * is set in both.  Binding the parameter to values again clears them.
+   *
+   * This holds for real batches.  For a single row, batch mode is not used:
+   * A set NULL mask then binds the parameter to NULL as a whole, and the
+   * default value is not available (i.e. the mask must not be set).
+   */
+  void BindDefault (unsigned num, const std::vector<bool>& defaultMask);
 
   /**
    * Binds the given parameter to a type (such as int64_t or std::string).

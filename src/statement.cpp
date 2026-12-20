@@ -8,6 +8,7 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <sstream>
@@ -99,7 +100,7 @@ Statement::ResizeParams (const size_t num)
   intParams.resize (total);
   stringParams.resize (total);
   stringPtrs.resize (total);
-  isNull.resize (total);
+  indicatorMap.resize (total);
 }
 
 MYSQL_STMT*
@@ -168,12 +169,14 @@ Statement::BindNull (const unsigned num)
 
   auto* bnd = BindRaw (num);
   bnd->buffer_type = MYSQL_TYPE_NULL;
+  bnd->u.indicator = nullptr;
 }
 
 void
-Statement::BindNull (const unsigned num, const std::vector<bool>& nullMask)
+Statement::BindIndicatorImpl (const unsigned num, const std::vector<bool>& mask,
+                              const enum_indicator_type indicator)
 {
-  const size_t count = nullMask.size ();
+  const size_t count = mask.size ();
   if (batchSize == BATCH_UNDEFINED)
     {
       batchSize = count;
@@ -182,37 +185,63 @@ Statement::BindNull (const unsigned num, const std::vector<bool>& nullMask)
   CHECK_EQ (count, batchSize);
 
   auto* bnd = BindRaw (num);
-  /* For the batch overload of BindNull, we require that the column has
-     previously been set to a non-NULL set of values and already has a type.
-     Then we just mask out some values that should be NULL.  */
+  /* We require that the column has previously been set to a set of values
+     and already has a type.  Then we just mark some of them, so that they
+     are replaced by NULL or the default.  */
   CHECK_NE (bnd->buffer_type, 0)
       << "Column " << num
-      << " should have been bound to some type before batch BindNull";
+      << " should have been bound to some type before marking values";
 
   /* The indicators below are only used in batch mode, which we do not
-     use for a single row.  */
+     use for a single row.  There, we can only bind to NULL.  */
   if (batchSize == 1)
     {
-      if (nullMask[0])
-        BindNull (num);
+      if (mask[0])
+        {
+          CHECK_EQ (indicator, STMT_INDICATOR_NULL)
+              << "Column " << num
+              << " cannot be bound to the default value for a single row";
+          BindNull (num);
+        }
       return;
     }
 
   const size_t offset = num * batchSize;
   /* u.indicator is of type char, which is compatible with the my_bool
-     stored in isNull, so we can reuse that.  But double check this is true
-     at compile time.  */
+     stored in indicatorMap (as needed for output parameters), so we can
+     use that for both.  But double check this is true at compile time.  */
   static_assert (
       std::is_same<
-        decltype (isNull)::value_type,
+        decltype (indicatorMap)::value_type,
         std::remove_pointer_t<decltype (bnd->u.indicator)>
       >::value,
-      "isNull element type must match MYSQL_BIND::u.indicator");
-  bnd->u.indicator = &isNull[offset];
+      "indicatorMap element type must match MYSQL_BIND::u.indicator");
+  if (bnd->u.indicator == nullptr)
+    {
+      bnd->u.indicator = &indicatorMap[offset];
+      std::fill_n (bnd->u.indicator, batchSize, STMT_INDICATOR_NONE);
+    }
 
+  /* A previous mask for the same indicator is replaced, while values
+     marked with the other one are kept if they are not set in the mask.  */
   for (size_t i = 0; i < count; ++i)
-    isNull[offset + i] = (nullMask[i]
-                            ? STMT_INDICATOR_NULL : STMT_INDICATOR_NONE);
+    if (mask[i])
+      indicatorMap[offset + i] = indicator;
+    else if (indicatorMap[offset + i] == indicator)
+      indicatorMap[offset + i] = STMT_INDICATOR_NONE;
+}
+
+void
+Statement::BindNull (const unsigned num, const std::vector<bool>& nullMask)
+{
+  BindIndicatorImpl (num, nullMask, STMT_INDICATOR_NULL);
+}
+
+void
+Statement::BindDefault (const unsigned num,
+                        const std::vector<bool>& defaultMask)
+{
+  BindIndicatorImpl (num, defaultMask, STMT_INDICATOR_DEFAULT);
 }
 
 void
@@ -379,7 +408,7 @@ Statement::Execute ()
   intParams.clear ();
   stringParams.clear ();
   stringPtrs.clear ();
-  isNull.clear ();
+  indicatorMap.clear ();
 }
 
 void
@@ -415,7 +444,7 @@ Statement::Query ()
       columnsByName.emplace (field->name, i);
 
       auto* bnd = &params[i];
-      bnd->is_null = &isNull[i];
+      bnd->is_null = &indicatorMap[i];
       switch (field->type)
         {
         case MYSQL_TYPE_TINY:
@@ -485,7 +514,7 @@ Statement::GetIndex (const std::string& col) const
 bool
 Statement::IsNull (const std::string& col) const
 {
-  return isNull[GetIndex (col)];
+  return indicatorMap[GetIndex (col)];
 }
 
 template <>
@@ -493,7 +522,7 @@ template <>
   Statement::Get<int64_t> (const std::string& col) const
 {
   const unsigned ind = GetIndex (col);
-  CHECK (!isNull[ind]) << "Column '" << col << "' is null";
+  CHECK (!indicatorMap[ind]) << "Column '" << col << "' is null";
   CHECK_EQ (params[ind].buffer_type, MYSQL_TYPE_LONGLONG)
       << "Column '" << col << "' is not of integer type";
 
@@ -518,7 +547,7 @@ template <>
   Statement::Get<std::string> (const std::string& col) const
 {
   const unsigned ind = GetIndex (col);
-  CHECK (!isNull[ind]) << "Column '" << col << "' is null";
+  CHECK (!indicatorMap[ind]) << "Column '" << col << "' is null";
   CHECK_EQ (params[ind].buffer_type, MYSQL_TYPE_LONG_BLOB)
       << "Column '" << col << "' is not of string type";
 

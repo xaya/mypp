@@ -353,5 +353,67 @@ TEST_F (StatementTests, BindBatch)
   EXPECT_FALSE (stmt.Fetch ());
 }
 
+TEST_F (StatementTests, BindDefault)
+{
+  db.Get ().Execute (R"(
+    CREATE TABLE `test` (
+      `id` INT NOT NULL PRIMARY KEY,
+      `number` INT NOT NULL DEFAULT 42,
+      `name` VARCHAR(64) NULL DEFAULT 'foo'
+    )
+  )");
+
+  Statement stmt(*db.Get ());
+  stmt.Prepare (3, R"(
+    INSERT INTO `test`
+      (`id`, `number`, `name`) VALUES (?, ?, ?)
+  )");
+  stmt.Bind<std::vector<int64_t>> (0, {1, 2, 3});
+  stmt.Bind<std::vector<int64_t>> (1, {10, 20, 30});
+  stmt.BindDefault (1, {false, true, false});
+  stmt.Bind<std::vector<std::string>> (2, {"a", "b", "c"});
+  stmt.BindDefault (2, {false, false, true});
+  stmt.BindNull (2, {false, true, false});
+  /* A mask replaces the previous one of the same kind only.  */
+  stmt.BindNull (2, {true, false, false});
+  stmt.Execute ();
+
+  /* Binding the whole column to NULL overrides the masks.  */
+  stmt.Reset ();
+  stmt.Bind<std::vector<int64_t>> (0, {4, 5});
+  /* Binding a parameter to values again clears its masks.  */
+  stmt.Bind<std::vector<int64_t>> (1, {0, 0});
+  stmt.BindDefault (1, {true, false});
+  stmt.Bind<std::vector<int64_t>> (1, {40, 50});
+  stmt.BindNull (1, {false, false});
+  stmt.Bind<std::vector<std::string>> (2, {"d", "e"});
+  stmt.BindDefault (2, {true, false});
+  stmt.BindNull (2);
+  stmt.Execute ();
+
+  stmt.Prepare (0, R"(
+    SELECT `number`, `name`
+      FROM `test`
+      ORDER BY `id`
+  )");
+  stmt.Query ();
+  ASSERT_TRUE (stmt.Fetch ());
+  EXPECT_EQ (stmt.Get<int64_t> ("number"), 10);
+  EXPECT_TRUE (stmt.IsNull ("name"));
+  ASSERT_TRUE (stmt.Fetch ());
+  EXPECT_EQ (stmt.Get<int64_t> ("number"), 42);
+  EXPECT_EQ (stmt.Get<std::string> ("name"), "b");
+  ASSERT_TRUE (stmt.Fetch ());
+  EXPECT_EQ (stmt.Get<int64_t> ("number"), 30);
+  EXPECT_EQ (stmt.Get<std::string> ("name"), "foo");
+  ASSERT_TRUE (stmt.Fetch ());
+  EXPECT_EQ (stmt.Get<int64_t> ("number"), 40);
+  EXPECT_TRUE (stmt.IsNull ("name"));
+  ASSERT_TRUE (stmt.Fetch ());
+  EXPECT_EQ (stmt.Get<int64_t> ("number"), 50);
+  EXPECT_TRUE (stmt.IsNull ("name"));
+  EXPECT_FALSE (stmt.Fetch ());
+}
+
 } // anonymous namespace
 } // namespace mypp
